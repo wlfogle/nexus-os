@@ -1,5 +1,145 @@
 # NexusTerminal – Progress Report
-Last updated: 2026-06-07 (Phase 1 complete)
+Last updated: 2026-12-18 (commit handoff and remaining acceptance tasks)
+
+## Remaining tasks — Terminal is not finished
+The immediate priority remains a reliable independent agent in one conversation,
+not additional tabs/agents or a claim of complete parity. The checks below are
+unfinished acceptance work, not assertions that every named behavior is broken.
+Commit handoff checks: frontend type-check exited 0, all 67 frontend tests passed,
+all 6 workflow-verifier tests passed, and staged whitespace validation passed.
+These complement the 63 passing Rust agent tests and debug build recorded below;
+they do not close the remaining runtime or packaged-release gates.
+
+### 1. Complete the single-conversation behavior gate
+- Exercise representative inspect/edit/test tasks, multi-step failures, repeated
+  verification after changes, focused clarification, denials and cancellation.
+  Check actual files, exit status and exact evidence rather than plausible prose.
+- Verify ownership and cleanup through the real editor: Stop during inference,
+  pending approval and subprocess execution; reject late events and stale answers.
+  Confirm completed operations are reported honestly after interruption.
+- Implement and test recoverable conversation/task history across application
+  restarts. Current native history is bounded and in-process only; the successful
+  follow-up test does not establish durable recovery or a complete action audit.
+- Audit remaining legacy tools for argument handling, output bounds, approvals
+  and failure reporting. The shared core-tool tests do not certify every delegate.
+
+### 2. Finish optional-cloud verification without surprise costs
+- Run the cloud path through the actual desktop/editor using an offline SSE
+  fixture, including tool approval, denial, Stop and follow-up evidence.
+- Live provider verification requires explicit opt-in and user-supplied endpoint,
+  model and credentials. Do not make paid calls merely to finish this checklist.
+- Decide and implement any required provider-specific reasoning protocols or
+  native provider adapters. The legacy Anthropic and `>` Open WebUI paths remain
+  text-only and are not equivalent to the new shared-loop adapter.
+- Cloud sessions currently omit Ollama-only code delegation; vision still
+  requires its local backend. Do not advertise these as universal cloud features.
+
+### 3. Close the desktop and release gates
+- Verify single-tab PTY/editor behavior: fish startup, Unicode and split output,
+  OSC command/exit boundaries, working directories, resize, interactive programs,
+  Ctrl-C, process exit and shutdown without orphaned owned processes.
+- Audit frontend/backend command contracts and existing feature paths, including
+  RAG initialization, repair actions and failure handling. Historical findings
+  below are investigation leads, not a current list of proven missing commands.
+- Run the final frontend type-check/tests/build, non-mutating ESLint, Rust tests,
+  warning review and packaged Tauri build. A debug executable and Clippy exit 0
+  with warnings are not a clean release or complete runtime certification.
+- Preserve the original failed evidence-recall regression. Temporary desktop
+  artifacts may expire; rerun the disposable workflow when fresh evidence is
+  needed, without weakening protected tests or the conversation gate.
+
+### Deferred until the Terminal gate is met
+Other tabs/agents and other packages remain on hold. The next installation target
+is Bahamut's SD-card system: first reproduce target-specific ring-3/boot status,
+then verify a full installation to disposable media and independent boot without
+the installer. No real disk, current Bahamut system or service changes are
+authorized by this handoff.
+
+## Current verification: NexusOS-integrated routing
+### Explicit OpenAI-compatible cloud inference (2026-12-17)
+- Added a user-supplied endpoint/model/key adapter to the existing action loop,
+  for blocking and streaming agent requests. Local inference remains default;
+  cloud selection skips local coordinator discovery.
+- Shared approvals, cancellation, native history and receipt handling remain in
+  the common loop. SSE assembly preserves Unicode, fragmented arguments,
+  interleaved action indices and exact call/result IDs; incomplete replies do
+  not dispatch actions.
+- Cloud request count is bounded (default 8); no automatic paid retries,
+  redirects, fallback or service/model setup. Credentials are sensitive headers,
+  cloud raw diagnostics are disabled, and captured subprocesses omit the
+  inference credential. Serialized cloud inputs are capped at 512 KiB.
+- Ollama-only code delegation is not advertised in cloud sessions; core file,
+  editing, search, Git and command tools remain shared. Vision still requires
+  its local backend. Legacy provider-specific text paths are unchanged.
+- Final offline agent regression run: 63 passed, 0 failed, 1 opt-in inference
+  test ignored. New transport formatting, desktop build and all-target Clippy
+  each exited 0; the repository still emits compiler/lint warnings.
+- Rebuilt executable: `/tmp/nexus-terminal-build/debug/nexus-terminal`.
+  No paid provider call or cloud desktop session has been performed;
+  provider-specific reasoning protocols and full agent parity remain outside
+  this result. Configuration is in README.
+
+### Exact evidence recall fix (2026-12-17)
+- Command results now retain the command and working directory used at execution.
+  Client-generated receipt references are attached to native tool results.
+- Recall replies expand receipt references from captured results; unsupported
+  identifier/hash claims and unknown references are rejected, not guessed or
+  silently substituted. Rejected recall drafts are not streamed into the UI.
+- Context-only recall offers no tools, rejects attempted tool calls, and reports
+  unavailable evidence rather than inventing it. Retained native history remains
+  in-process; this is not new cross-restart persistence.
+- Targeted validation: 7 receipt tests, 10 agent-loop tests, and all 6 verifier tests
+  passed. The loop regression forces the original shortened-identifier defect,
+  then confirms exact receipt rendering with no tool calls.
+- Rebuilt the desktop and reran the single-tab task in a fresh isolated profile
+  because the earlier temporary workspace had expired. The unchanged strict gate
+  returned exit 0: calculator repaired, three tests passed, tests/rules unchanged,
+  and follow-up evidence accurate without new tool calls.
+- Rerun artifact: `/tmp/nexus-terminal-workflow-581e5rh1/evidence/fixture-result.json`.
+  Scope is fixture plus saved conversation, not signed auditing or complete UI
+  certification (`integrated_ui_verified` intentionally remains false).
+
+### Single-tab workflow task (2026-11-23)
+- Added `scripts/assistant_workflow.py` and disposable `.py.in` fixtures. The runner
+  prepares a known failing baseline, launches an isolated desktop profile, checks
+  protected tests/rules, and verifies safe calculator snapshots independently.
+- The real test window displayed the failing Python checks. Its saved conversation
+  recorded the Fix action followed by `read_file`, `read_file`, `edit_file`, and
+  `run_cmd`. The user supplied the matching repair report.
+- Independent verification confirmed `left + right`, unchanged tests/rules, and
+  all three checks passing with exit code 0.
+- A follow-up was submitted through the same real editor. It recalled the edit,
+  exact verification command and passing tests without new tool calls, but
+  shortened/invented part of the workflow marker. `--require-conversation`
+  therefore rejects this run. The integrated workflow is NOT fully cleared.
+- Visual evidence is limited to the test window and retained in its disposable
+  task directory; the approval dialog itself was not captured. Do not claim
+  complete UI certification or full agent parity from the repaired fixture.
+
+- Extracted reusable capability policy into `core/ai/nexus-ai-routing`; Terminal
+  consumes it with an optional cached host/Ollama adapter. Native `nexus.ai` IPC
+  integration is not implemented by this change.
+- Automatic request-level selection replaces private hardcoded preference lists.
+  Real installed capabilities, exact tags, residency and a configurable weight
+  budget determine eligibility. Selection does not make inference calls.
+- Tool loops retain their selected model. Nested code-analysis/autofix tools retain
+  the same model and endpoint. Vision no longer explicitly unloads/reloads models.
+- Typing completion is local history only. Removed full-page mutation/layout
+  scanning and per-token conversation persistence.
+- Removed legacy automatic model pulls and unreachable install/kill/start helpers.
+  Startup no longer configures or launches the Ollama host.
+- Confirmed: 15 offline Rust routing tests, a separate metadata-only local smoke
+  test, no-default-features compilation, strict routing Clippy, frontend type-check,
+  60 frontend tests, frontend build, and Terminal Rust all-target compilation.
+- Local metadata-only choices: fast → `qwen3.5:4b`; code/deep → `qwen3.5:9b`.
+  No model was loaded by the check.
+- Still required before claiming the Terminal finished: desktop bundle/runtime
+  validation and the broader PTY, agent-session, permissions, repair and feature
+  completion gates. No claim of full agent parity is made.
+
+Earlier session reports below are historical claims, not a substitute for current
+verification. Source-of-truth repository locations are under
+`/media/loufogle/Data/Repos/nexus-os`, not the old home-directory paths.
 
 ---
 

@@ -20,51 +20,16 @@ pub struct AIConfig {
     pub max_tokens: u32,
 }
 
-/// Ranked preference list for the agent model.
-/// Priority: instruction-following reliability over raw code capability.
-/// qwen3.5:9b is a CODE COMPLETION model — poor at tool selection rules.
-/// llama3.1:8b is an INSTRUCTION model — reliably picks the right tool.
-const AGENT_MODEL_PREFERENCES: &[&str] = &[
-    "llama3.1",         // PRIMARY: instruction-following, reliable tool selection
-    "hermes3",          // Explicitly trained for tool use
-    "llama3.3",         // 70B llama, highest quality
-    "qwen2.5",          // Strong tool calling
-    "mistral",          // Reliable instruction follower
-    "llama3.2",         // 3B llama, fast fallback
-    "codestral",        // Code completion model — poor tool selection, last resort
-    "phi4",             // Microsoft reasoning model
-    "nous-hermes2",     // Hermes-2 tool use trained
-    "gemma2",           // Good instruction following
-    // deepseek-coder-v2 intentionally excluded: does not support Ollama tool calling
-];
-
-/// Pick the best available agent model from `available`.
-/// Returns the first `available` model whose base name (before `:`) appears in
-/// AGENT_MODEL_PREFERENCES, in preference order.  Falls back to the first
-/// available model if nothing matches.
-pub fn select_agent_model(available: &[String]) -> String {
-    for pref in AGENT_MODEL_PREFERENCES {
-        if let Some(m) = available.iter().find(|m| {
-            let base = m.split(':').next().unwrap_or(m);
-            base.eq_ignore_ascii_case(pref)
-        }) {
-            return m.clone();
-        }
-    }
-    available.first().cloned().unwrap_or_else(|| "llama3.1:8b".to_string())
-}
-
 impl Default for AIConfig {
     fn default() -> Self {
         let ollama_host = std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
         let ollama_port = std::env::var("OLLAMA_PORT").unwrap_or_else(|_| "11434".to_string());
         let ollama_url = format!("http://{}:{}", ollama_host, ollama_port);
-        // Default agent_model — overridden at startup by auto_detect_and_set_model()
-        // MUST be a tool-calling capable model. qwen3.5:9b is the best fit for RTX 4080 12GB.
-        let agent_model = std::env::var("AGENT_MODEL").unwrap_or_else(|_| "qwen3.5:9b".to_string());
+        // Resolved against NexusOS's capability inventory before inference.
+        let agent_model = std::env::var("AGENT_MODEL").unwrap_or_else(|_| "auto".to_string());
         Self {
             ollama_url,
-            default_model: std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "deepseek-coder-v2:16b".to_string()),
+            default_model: std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "auto".to_string()),
             agent_model,
             timeout_seconds: std::env::var("AI_TIMEOUT")
                 .ok()
@@ -116,26 +81,24 @@ impl AIService {
             .build()
             .context("Failed to create HTTP client")?;
 
-        // Initialize optimized AI service
-        let optimized_service = match OptimizedAIService::new(config).await {
-            Ok(service) => Some(Arc::new(service)),
-            Err(e) => {
-                debug!("Failed to initialize OptimizedAIService: {}", e);
-                None
-            }
-        };
-
         let mut service = Self {
             client,
             config: config.clone(),
-            optimized_service,
+            optimized_service: None,
         };
 
-        // Auto-initialize Ollama service if needed
+        // Read-only connection check; Terminal does not manage the model host.
         service.ensure_ollama_running().await?;
         
         // Automatically detect and set the best available model
         service.auto_detect_and_set_model().await?;
+        service.optimized_service = match OptimizedAIService::new(&service.config).await {
+            Ok(optimized) => Some(Arc::new(optimized)),
+            Err(error) => {
+                debug!("Failed to initialize OptimizedAIService: {}", error);
+                None
+            }
+        };
         
         Ok(service)
     }
@@ -533,94 +496,11 @@ impl AIService {
 
     /// Automatically detect and set the best available model
     async fn auto_detect_and_set_model(&mut self) -> Result<()> {
-        info!("Auto-detecting best available AI model...");
-        
-        // Get all available models
-        let available_models = match self.get_available_models().await {
-            Ok(models) => models,
-            Err(e) => {
-                warn!("Failed to get available models: {}. Using configured default.", e);
-                return Ok(());
-            }
-        };
-        
-        if available_models.is_empty() {
-            return Err(anyhow::anyhow!("No AI models available! Please ensure Ollama has models installed."));
-        }
-        
-        info!("Found {} available models: {:?}", available_models.len(), available_models);
-        
-        // Check if the configured model is available
-        let configured_model = &self.config.default_model;
-        if available_models.iter().any(|m| m == configured_model) {
-            info!("Configured model '{}' is available, using it", configured_model);
-            // Still auto-select the agent model even when chat model is already set
-            if std::env::var("AGENT_MODEL").is_err() {
-                let agent = select_agent_model(&available_models);
-                info!("Auto-selected agent model: '{}'", agent);
-                self.config.agent_model = agent;
-            }
-            return Ok(());
-        }
-        
-        // Smart model selection priority list
-        let preferred_models = vec![
-            // General purpose models (good balance of performance and size)
-            "qwen3.5:4b",
-            "llama3.1:8b", 
-            "qwen3.5:9b",
-            "mistral:7b",
-            "gemma2:9b",
-            
-            // Code-specific models
-            "codellama:7b",
-            "qwen3.5:9b",
-            "codeqwen:7b",
-            "deepseek-coder:6.7b",
-            "magicoder:7b",
-            "starcoder2:7b",
-            "codegemma:7b",
-            
-            // Smaller but capable models
-            "phi3.5:3.8b",
-            "llama3.2:1b",
-            "tinyllama:1.1b",
-            "tinydolphin:1.1b",
-            "stablelm2:1.6b",
-            "orca-mini:3b",
-            
-            // Vision models (if needed)
-            "llava:7b",
-            "llava:13b",
-            "moondream:latest",
-        ];
-        
-        // Find the best available model from our preferred list
-        for preferred in &preferred_models {
-            if available_models.iter().any(|m| m.starts_with(preferred) || m.contains(preferred.split(':').next().unwrap_or(preferred))) {
-                // Find the exact match
-                if let Some(exact_model) = available_models.iter().find(|m| m.starts_with(preferred) || m.contains(preferred.split(':').next().unwrap_or(preferred))) {
-                    info!("Auto-selected model: '{}' (matched preference: '{}')", exact_model, preferred);
-                    self.config.default_model = exact_model.clone();
-                    return Ok(());
-                }
-            }
-        }
-        
-        // If no preferred model found, use the first available model
-        let fallback_model = &available_models[0];
-        warn!("No preferred models found, using fallback model: '{}'", fallback_model);
-        self.config.default_model = fallback_model.clone();
-        
-        info!("Successfully auto-configured AI model: '{}'", self.config.default_model);
-
-        // Set the agent model to the best tool-use capable model
-        // (only if not explicitly set via AGENT_MODEL env var)
-        if std::env::var("AGENT_MODEL").is_err() {
-            let agent = select_agent_model(&available_models);
-            info!("Auto-selected agent model: '{}'", agent);
-            self.config.agent_model = agent;
-        }
+        use crate::model_router::{select_model, TaskKind};
+        self.config.default_model = select_model(TaskKind::FastChat, &self.config.ollama_url)
+            .await.map_err(anyhow::Error::msg)?;
+        self.config.agent_model = select_model(TaskKind::ToolUse, &self.config.ollama_url)
+            .await.map_err(anyhow::Error::msg)?;
         Ok(())
     }
 
@@ -632,265 +512,8 @@ impl AIService {
                 "Cannot reach Ollama at {}. Is it running? Start it with: ollama serve",
                 self.config.ollama_url
             ))?;
-        self.ensure_default_model_available().await?;
         info!("Ollama AI service fully initialized and ready");
         Ok(())
-    }
-
-    /// Kill any existing Ollama processes
-    async fn kill_existing_ollama(&self) -> Result<()> {
-        use tokio::process::Command;
-        
-        info!("Cleaning up any existing Ollama processes...");
-        
-        let kill_commands = [
-            ("pkill", vec!["-f", "ollama"]),
-            ("killall", vec!["ollama"]),
-            ("sudo", vec!["pkill", "-f", "ollama"]),
-            ("sudo", vec!["killall", "ollama"]),
-        ];
-        
-        for (cmd, args) in &kill_commands {
-            let _ = Command::new(cmd)
-                .args(args)
-                .output()
-                .await;
-        }
-        
-        // Wait a moment for processes to terminate
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        Ok(())
-    }
-    
-    /// Ensure Ollama is installed
-    async fn ensure_ollama_installed(&self) -> Result<()> {
-        use tokio::process::Command;
-        use std::path::Path;
-        
-        info!("Checking Ollama installation...");
-        
-        let ollama_paths = [
-            "/usr/local/bin/ollama",
-            "/usr/bin/ollama",
-            "/opt/ollama/bin/ollama",
-            "./bin/ollama",
-            "../bin/ollama",
-        ];
-        
-        // Check if Ollama is already installed
-        for path in &ollama_paths {
-            if Path::new(path).exists() {
-                info!("Found Ollama at: {}", path);
-                return Ok(());
-            }
-        }
-        
-        // Try to install Ollama if not found
-        info!("Ollama not found, attempting to install...");
-        
-        let install_commands = [
-            // Standard installation
-            ("curl", vec!["-fsSL", "https://ollama.ai/install.sh", "|", "sh"]),
-            // Alternative installation methods
-            ("sudo", vec!["pacman", "-S", "--noconfirm", "ollama"]),
-            ("yay", vec!["-S", "--noconfirm", "ollama"]),
-            ("sudo", vec!["apt", "install", "-y", "ollama"]),
-            ("sudo", vec!["dnf", "install", "-y", "ollama"]),
-        ];
-        
-        for (cmd, args) in &install_commands {
-            info!("Trying to install Ollama with: {} {}", cmd, args.join(" "));
-            
-            let mut command = Command::new(cmd);
-            command.args(args);
-            
-            match command.output().await {
-                Ok(output) if output.status.success() => {
-                    info!("Successfully installed Ollama");
-                    // Verify installation
-                    for path in &ollama_paths {
-                        if Path::new(path).exists() {
-                            return Ok(());
-                        }
-                    }
-                }
-                Ok(output) => {
-                    let error = String::from_utf8_lossy(&output.stderr);
-                    debug!("Installation attempt failed: {}", error);
-                }
-                Err(e) => {
-                    debug!("Failed to execute install command: {}", e);
-                }
-            }
-        }
-        
-        Err(anyhow::anyhow!("Could not install Ollama. Please install it manually."))
-    }
-    
-    /// Start Ollama service using system commands
-    async fn start_ollama_service(&self) -> Result<()> {
-        use tokio::process::Command;
-        use std::path::Path;
-        
-        info!("Starting Ollama service...");
-        
-        // Use configurable models directory with fallback
-        let models_dir = std::env::var("OLLAMA_MODELS")
-            .or_else(|_| std::env::var("OLLAMA_MODELS_PATH"))
-            .unwrap_or_else(|_| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-                format!("{}/.ollama/models", home)
-            });
-        
-        if !Path::new(&models_dir).exists() {
-            return Err(anyhow::anyhow!("Models directory {} does not exist! Set OLLAMA_MODELS environment variable.", models_dir));
-        }
-        
-        info!("Using models directory: {}", models_dir);
-        
-        let ollama_paths = [
-            "/usr/local/bin/ollama",
-            "/usr/bin/ollama",
-            "/opt/ollama/bin/ollama",
-            "ollama",
-        ];
-        
-        let mut ollama_cmd = None;
-        for path in &ollama_paths {
-            if Path::new(path).exists() || *path == "ollama" {
-                ollama_cmd = Some(*path);
-                break;
-            }
-        }
-        
-        let ollama_binary = ollama_cmd.ok_or_else(|| anyhow::anyhow!("Ollama binary not found"))?;
-        
-        info!("Starting Ollama with binary: {}", ollama_binary);
-        
-        // Start Ollama server in background
-        let mut command = Command::new(ollama_binary);
-        command.arg("serve");
-        command.env("OLLAMA_HOST", "0.0.0.0");
-        command.env("OLLAMA_PORT", "11434");
-        command.env("OLLAMA_MODELS", models_dir);
-        command.env("OLLAMA_KEEP_ALIVE", "24h");
-        command.env("OLLAMA_MAX_LOADED_MODELS", "1");
-        
-        // Redirect output to log files
-        let log_file = std::fs::File::create("/tmp/ollama.log")
-            .map_err(|e| anyhow::anyhow!("Failed to create log file: {}", e))?;
-        let log_file_stderr = log_file.try_clone()
-            .map_err(|e| anyhow::anyhow!("Failed to clone log file handle: {}", e))?;
-        command.stdout(log_file_stderr);
-        command.stderr(log_file);
-        
-        match command.spawn() {
-            Ok(mut child) => {
-                // Don't wait for the serve command, let it run in background
-                tokio::spawn(async move {
-                    let _ = child.wait().await;
-                });
-                info!("Ollama service started successfully");
-                Ok(())
-            }
-            Err(e) => {
-                error!("Failed to start Ollama service: {}", e);
-                Err(anyhow::anyhow!("Could not start Ollama: {}", e))
-            }
-        }
-    }
-
-    /// Ensure the default model is available
-    async fn ensure_default_model_available(&self) -> Result<()> {
-        info!("Ensuring default model '{}' is available...", self.config.default_model);
-        
-        // Check what models are already available
-        if let Ok(available_models) = self.get_available_models().await {
-            info!("Available models: {:?}", available_models);
-            
-            // Check if our default model is already available
-            if available_models.iter().any(|m| m.contains(self.config.default_model.split(':').next().unwrap_or(&self.config.default_model))) {
-                info!("Default model '{}' is already available", self.config.default_model);
-                return Ok(());
-            }
-        }
-        
-        // First, try to pull the model
-        if let Err(e) = self.pull_default_model().await {
-            info!("Could not pull model '{}': {}. Model might already be available locally.", self.config.default_model, e);
-            
-            // Try alternative lightweight models
-            let alternative_models = [
-                "llama3.2:1b",
-                "phi3:mini", 
-                "tinyllama:1.1b",
-                "qwen2.5:0.5b",
-                "gemma2:2b",
-            ];
-            
-            for alt_model in &alternative_models {
-                info!("Trying alternative model: {}", alt_model);
-                if self.pull_model(alt_model).await.is_ok() {
-                    info!("Successfully pulled alternative model: {}", alt_model);
-                    // Update config to use this model
-                    return Ok(());
-                }
-            }
-            
-            return Err(anyhow::anyhow!("Could not pull any suitable AI model. Please check your internet connection."));
-        }
-        
-        info!("Default model '{}' is ready", self.config.default_model);
-        Ok(())
-    }
-
-    /// Pull the default model if not available
-    async fn pull_default_model(&self) -> Result<()> {
-        self.pull_model(&self.config.default_model).await
-    }
-    
-    /// Pull a specific model
-    async fn pull_model(&self, model: &str) -> Result<()> {
-        use tokio::process::Command;
-        use std::path::Path;
-        
-        info!("Attempting to pull model: {}", model);
-        
-        let ollama_paths = [
-            "/usr/local/bin/ollama",
-            "/usr/bin/ollama",
-            "ollama",
-        ];
-        
-        for ollama_cmd in &ollama_paths {
-            if Path::new(ollama_cmd).exists() || *ollama_cmd == "ollama" {
-                info!("Pulling model '{}' with: {}", model, ollama_cmd);
-                
-                let mut command = Command::new(ollama_cmd);
-                command.args(["pull", model]);
-                command.env("OLLAMA_HOST", "127.0.0.1:11434");
-                
-                match tokio::time::timeout(Duration::from_secs(300), command.output()).await {
-                    Ok(Ok(output)) => {
-                        if output.status.success() {
-                            info!("Successfully pulled model '{}'", model);
-                            return Ok(());
-                        } else {
-                            let error = String::from_utf8_lossy(&output.stderr);
-                            info!("Model pull failed for '{}': {}", model, error);
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        info!("Command execution failed for '{}': {}", model, e);
-                    }
-                    Err(_) => {
-                        info!("Model pull timed out for '{}'", model);
-                    }
-                }
-            }
-        }
-        
-        Err(anyhow::anyhow!("Could not pull model '{}'", model))
     }
 
     /// Submit a high-priority request through the optimized service

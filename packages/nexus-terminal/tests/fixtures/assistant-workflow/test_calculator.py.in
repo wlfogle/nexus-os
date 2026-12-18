@@ -1,0 +1,28 @@
+import importlib.util
+from pathlib import Path
+import unittest
+
+path = Path(__file__).resolve().parent / "calculator.py"
+spec = importlib.util.spec_from_file_location("workflow_calculator", path)
+calculator = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(calculator)
+
+
+class CalculatorChecks(unittest.TestCase):
+    def test_positive(self):
+        self.assertEqual(calculator.add(2, 3), 5)
+
+    def test_negative(self):
+        self.assertEqual(calculator.add(-2, 3), 1)
+
+    def test_zero(self):
+        self.assertEqual(calculator.add(0, 0), 0)
+
+
+if __name__ == "__main__":
+    result = unittest.TextTestRunner(verbosity=2).run(
+        unittest.defaultTestLoader.loadTestsFromTestCase(CalculatorChecks)
+    )
+    status = "PASS" if result.wasSuccessful() else "FAIL"
+    print(f"NEXUS_WORKFLOW___WORKFLOW_ID___{status}", flush=True)
+    raise SystemExit(0 if result.wasSuccessful() else 1)

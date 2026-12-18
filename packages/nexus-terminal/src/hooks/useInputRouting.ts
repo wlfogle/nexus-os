@@ -6,6 +6,7 @@ import { selectActiveTab, addAIMessage, updateTabTerminalId } from '../store/sli
 import { commandRoutingService, translateNLToShell } from '../services/commandRouting';
 import { routingLogger } from '../utils/logger';
 import { SHELL_CONFIGS, ShellType } from '../types/terminal';
+import { recordToolCall, recordToolResult, type AgentToolCall } from '../services/agentEvents';
 
 export const useInputRouting = () => {
   const dispatch = useDispatch();
@@ -162,24 +163,23 @@ export const useInputRouting = () => {
         try {
           routingLogger.info('Sending to NexusAI agent (streaming)', 'agent_stream', { query: trimmed });
 
-          const sessionId = `route_${Date.now()}`;
+          const sessionId = `${activeTab.id}:route:${crypto.randomUUID()}`;
           const tabId = activeTab.id;
-          const localTools: Array<{ tool: string; args: string; result?: string }> = [];
+          let localTools: AgentToolCall[] = [];
 
           const ul1 = await listen<{ session_id: string; token: string }>('agent-token', ({ payload }) => {
             if (payload.session_id !== sessionId) return;
             // tokens accumulate; committed via agent-done
           });
 
-          const ul2 = await listen<{ session_id: string; tool: string; args: string }>('agent-tool-call', ({ payload }) => {
+          const ul2 = await listen<{ session_id: string; call_id: string; tool: string; args: string }>('agent-tool-call', ({ payload }) => {
             if (payload.session_id !== sessionId) return;
-            localTools.push({ tool: payload.tool, args: payload.args });
+            localTools = recordToolCall(localTools, payload);
           });
 
-          const ul2b = await listen<{ session_id: string; tool: string; result: string }>('agent-tool-result', ({ payload }) => {
+          const ul2b = await listen<{ session_id: string; call_id: string; tool: string; result: string }>('agent-tool-result', ({ payload }) => {
             if (payload.session_id !== sessionId) return;
-            const idx = localTools.map(t => t.tool).lastIndexOf(payload.tool);
-            if (idx >= 0 && !localTools[idx].result) localTools[idx].result = payload.result;
+            localTools = recordToolResult(localTools, payload);
           });
 
           const ul3 = await listen<{ session_id: string; answer: string }>('agent-done', ({ payload }) => {

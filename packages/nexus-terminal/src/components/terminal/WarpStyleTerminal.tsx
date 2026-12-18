@@ -23,10 +23,21 @@ export const WarpStyleTerminal: React.FC<WarpStyleTerminalProps> = ({ className 
   const tabs = useSelector(selectAllTabs);
   const activeTab = useSelector(selectActiveTab);
   const isCreatingTab = useSelector((state: any) => state.terminalTabs.isCreatingTab);
+  const createdDefault = React.useRef(false);
+  const latestTabs = React.useRef(tabs);
+  const mounted = React.useRef(true);
+  const ownedTerminals = React.useRef(new Map<string, string>());
+  latestTabs.current = tabs;
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   // Create default tab (fish shell, home dir) on first load
   useEffect(() => {
-    if (tabs.length === 0) {
+    if (tabs.length === 0 && !createdDefault.current) {
+      createdDefault.current = true;
       dispatch(createTab({
         shell: ShellType.FISH,
         title: 'Terminal',
@@ -40,11 +51,26 @@ export const WarpStyleTerminal: React.FC<WarpStyleTerminalProps> = ({ className 
   // update) and can race with an in-flight invoke, spawning a duplicate PTY.
   const creatingTabs = React.useRef<Set<string>>(new Set());
 
+  useEffect(() => {
+    const live = new Set(tabs.map(tab => tab.id));
+    for (const [tabId, terminalId] of ownedTerminals.current) {
+      if (!live.has(tabId)) {
+        ownedTerminals.current.delete(tabId);
+        void invoke('kill_terminal', { terminalId }).catch(error => {
+          terminalLogger.error('PTY close failed', error as Error);
+        });
+      }
+    }
+  }, [tabs]);
+
   // Create a real PTY backend for every tab that doesn't have one yet
   useEffect(() => {
     const createBackendTerminals = async () => {
       for (const tab of tabs) {
-        if (tab.terminalId) continue;                       // already has a PTY
+        if (tab.terminalId) {
+          ownedTerminals.current.set(tab.id, tab.terminalId);
+          continue;
+        }
         if (creatingTabs.current.has(tab.id)) continue;    // creation in-flight
         creatingTabs.current.add(tab.id);
         try {
@@ -55,6 +81,11 @@ export const WarpStyleTerminal: React.FC<WarpStyleTerminalProps> = ({ className 
             cwd: tab.workingDirectory === '~' ? null : tab.workingDirectory,
             env: tab.environmentVars
           });
+          if (!mounted.current || !latestTabs.current.some(current => current.id === tab.id)) {
+            await invoke('kill_terminal', { terminalId });
+            continue;
+          }
+          ownedTerminals.current.set(tab.id, terminalId);
           terminalLogger.info('PTY created', 'terminal_created', { terminalId, tabId: tab.id });
           dispatch(updateTabTerminalId({ tabId: tab.id, terminalId }));
         } catch (error) {
@@ -93,9 +124,13 @@ export const WarpStyleTerminal: React.FC<WarpStyleTerminalProps> = ({ className 
 
       {/* Active terminal — fills all remaining space */}
       <div style={{ flex: '1 1 0%', minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-        {activeTab ? (
-          <TerminalWithAI key={activeTab.id} tab={activeTab} />
-        ) : (
+        {tabs.map(tab => (
+          <div key={tab.id} aria-hidden={tab.id !== activeTab?.id}
+            style={{ display: tab.id === activeTab?.id ? 'flex' : 'none', flex: 1, minHeight: 0, flexDirection: 'column' }}>
+            <TerminalWithAI tab={tab} />
+          </div>
+        ))}
+        {!activeTab && (
           <div className="flex items-center justify-center h-full text-gray-500">
             <div className="text-center">
               <div className="text-5xl mb-3">🖥️</div>

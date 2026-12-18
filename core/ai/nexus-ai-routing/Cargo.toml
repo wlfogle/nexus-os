@@ -1,0 +1,19 @@
+[package]
+name = "nexus-ai-routing"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Transport-independent model routing policy for NexusOS AI consumers"
+
+[features]
+default = []
+ollama = ["dep:reqwest", "dep:tokio", "dep:serde", "dep:futures"]
+
+[dependencies]
+reqwest = { version = "0.12", features = ["json"], optional = true }
+tokio = { version = "1", features = ["sync", "time"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+futures = { version = "0.3", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util"] }

@@ -10,6 +10,9 @@ import { TerminalTab, TerminalBlock } from '../../types/terminal';
 import { addError, addTerminalBlock, updateTabWorkingDirectory } from '../../store/slices/terminalTabSlice';
 import { useInputRouting } from '../../hooks/useInputRouting';
 import { routeCommand } from '../../services/commandRouting';
+import { predictFromHistory } from '../../services/historyPrediction';
+import { type AgentToolCall } from '../../services/agentEvents';
+import { startAgentSession, type AgentSession } from '../../services/agentSession';
 import { terminalLogger } from '../../utils/logger';
 import { BlockList } from './BlockList';
 import '@xterm/xterm/css/xterm.css';
@@ -27,11 +30,24 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
   const [blockListOpen, setBlockListOpen] = useState(false); // Warp-style block timeline overlay
   const [isTerminalReady, setIsTerminalReady] = useState(false);
   const [agentModel, setAgentModel] = useState('…');
+  const activeAgent = useRef<AgentSession | null>(null);
 
   // Fetch the actual agent model name from backend on mount
   useEffect(() => {
     invoke<string>('get_agent_model').then(setAgentModel).catch(() => setAgentModel('local'));
   }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    listen<{ session_id: string; model: string }>('agent-model', ({ payload }) => {
+      if (payload.session_id.startsWith(`${tab.id}:`)) setAgentModel(payload.model);
+    }).then(unlisten => {
+      if (disposed) unlisten();
+      else cleanup = unlisten;
+    }).catch(error => terminalLogger.error('Model status listener failed', error as Error));
+    return () => { disposed = true; cleanup?.(); };
+  }, [tab.id]);
 
   // Centralized routing: differentiates shell commands from natural language
   const { isShellCommand } = useInputRouting();
@@ -402,6 +418,7 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
       }>(
         'agent-question',
         ({ payload }) => {
+          if (!payload.session_id.startsWith(`${tab.id}:`)) return;
           setAgentQuestion({
             sessionId: payload.session_id,
             question: payload.question,
@@ -429,46 +446,8 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
       data.scan_path &&
       option.toLowerCase().includes('fix')
     ) {
-      const fixSessionId = `fix_${Date.now()}`;
-      const streamId = `fix_stream_${Date.now()}`;
-      setAiBlocks(prev => [...prev, {
-        id: streamId, role: 'assistant', content: '', streaming: '🔧 Fix engine starting…'
-      }]);
-      setIsAILoading(true);
-
-      // Listen for fix-progress events
-      const uFix = await listen<{
-        session_id: string; stage: string; message: string;
-        done: boolean; errors_found: number; errors_fixed: number;
-      }>('fix-progress', ({ payload }) => {
-        if (payload.session_id !== fixSessionId) return;
-        const icon = payload.stage === 'done' ? '✅' :
-                     payload.stage === 'fixing' ? '🔧' :
-                     payload.stage === 'verifying' ? '🔍' : '⏳';
-        setAiBlocks(prev => prev.map(b =>
-          b.id === streamId
-            ? { ...b, streaming: payload.done ? undefined : `${icon} ${payload.message}`,
-                content: payload.done ? payload.message : '' }
-            : b
-        ));
-        if (payload.done) { setIsAILoading(false); uFix(); }
-      });
-
-      await listen<{ session_id: string; answer: string }>('agent-done', ({ payload }) => {
-        if (payload.session_id !== fixSessionId) return;
-        setAiBlocks(prev => prev.map(b =>
-          b.id === streamId ? { ...b, content: payload.answer, streaming: undefined } : b
-        ));
-        setIsAILoading(false);
-      });
-
-      invoke('scan_and_fix', { scanPath: data.scan_path, sessionId: fixSessionId })
-        .catch(() => {
-          setAiBlocks(prev => prev.map(b =>
-            b.id === streamId ? { ...b, content: '❌ Fix engine failed to start', streaming: undefined } : b
-          ));
-          setIsAILoading(false);
-        });
+      await activeAgent.current?.cancel();
+      startNativeRequest(`Fix errors under ${data.scan_path}`, `Fix errors under ${data.scan_path}`, false, data.scan_path);
       return;
     }
 
@@ -484,7 +463,7 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
   const [unifiedInput, setUnifiedInput] = useState('');
   const [inputMode, setInputMode] = useState<'shell' | 'ai' | 'detecting'>('detecting');
   const [isAILoading, setIsAILoading] = useState(false);
-  const [aiBlocks, setAiBlocks] = useState<Array<{ id: string; role: string; content: string; streaming?: string; tools?: Array<{tool: string; result?: string}> }>>([]);
+  const [aiBlocks, setAiBlocks] = useState<Array<{ id: string; role: string; content: string; streaming?: string; tools?: AgentToolCall[] }>>([]);
   const aiBlocksEndRef = useRef<HTMLDivElement>(null);
   const unifiedInputRef = useRef<HTMLInputElement>(null);
   const classifyDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -494,6 +473,71 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
   const [isHealing, setIsHealing] = useState(false);
   const termOutputBuffer = useRef<string>(''); // accumulates raw terminal output
   const errorCheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => { void activeAgent.current?.cancel(false); };
+  }, []);
+
+  const startNativeRequest = (
+    text: string, label = text, healing = false, fixPath?: string,
+  ) => {
+    if (activeAgent.current?.active) return;
+    const sessionId = `${tab.id}:${fixPath ? 'fix' : healing ? 'heal' : 'agent'}:${crypto.randomUUID()}`;
+    const streamId = `stream:${crypto.randomUUID()}`;
+    setAiBlocks(previous => [...previous,
+      { id: `user:${crypto.randomUUID()}`, role: 'user', content: label },
+      { id: streamId, role: 'assistant', content: '', streaming: 'Starting…' },
+    ]);
+    setIsAILoading(!healing);
+    setIsHealing(healing);
+    setAIPanelOpen(true);
+    const finish = () => {
+      if (activeAgent.current === session) {
+        activeAgent.current = null;
+        setIsAILoading(false);
+        setIsHealing(false);
+        setAgentQuestion(null);
+      }
+    };
+    const recent = tab.recentBlocks.slice(-3)
+      .map(block => `$ ${block.command}\n${block.output.slice(0, 2000)}\n(exit ${block.exitCode})`).join('\n\n');
+    const reports = aiBlocks.filter(block => block.role === 'assistant' && !block.streaming)
+      .slice(-2).map(block => block.content.slice(0, 1500)).join('\n\n');
+    const request = fixPath
+      ? { kind: 'fix' as const, sessionId, scanPath: fixPath }
+      : {
+        kind: 'chat' as const, sessionId, message: text,
+        cwd: !tab.workingDirectory || tab.workingDirectory === '~' ? null : tab.workingDirectory,
+        history: aiBlocks.filter(block => !block.streaming && block.content
+          && (block.role === 'user' || block.role === 'assistant'))
+          .slice(-20).map(block => ({ role: block.role, content: block.content })),
+        context: [
+          `Shell: ${tab.shell}`, `Directory: ${tab.workingDirectory}`,
+          recent ? `Recent terminal output:\n${recent}` : '',
+          reports ? `Recent interface reports (verify against current files and tool results):\n${reports}` : '',
+        ].filter(Boolean).join('\n'),
+      };
+    const session: AgentSession = startAgentSession(request, {
+      onText: streaming => setAiBlocks(previous => previous.map(block =>
+        block.id === streamId ? { ...block, streaming } : block)),
+      onTools: tools => setAiBlocks(previous => previous.map(block =>
+        block.id === streamId ? { ...block, tools } : block)),
+      onDone: (answer, tools) => {
+        const details = tools.map(tool =>
+          `Tool: ${tool.tool}\n\`\`\`\n${(tool.result ?? '(no result)').slice(0, 1200)}\n\`\`\``).join('\n\n');
+        const content = [details, answer.trim() || 'No final answer was supplied.'].filter(Boolean).join('\n\n');
+        setAiBlocks(previous => previous.map(block =>
+          block.id === streamId ? { ...block, content, streaming: undefined, tools: undefined } : block));
+        finish();
+      },
+      onError: error => {
+        setAiBlocks(previous => previous.map(block =>
+          block.id === streamId ? { ...block, content: error, streaming: undefined } : block));
+        finish();
+      },
+    });
+    activeAgent.current = session;
+  };
 
   // Error patterns that indicate a failed command
   const isErrorOutput = (text: string): boolean => {
@@ -527,23 +571,15 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
 
   // Self-healing: re-run command via agent with full error context
   const handleHeal = async () => {
-    if (!errorState) return;
+    if (!errorState || activeAgent.current?.active) return;
     setErrorState(null);
     setIsHealing(true);
 
-    // Re-run command via run_cmd to get clean captured output for the agent
-    let capturedOutput = errorState.output;
-    try {
-      const result = await invoke<{ stdout: string; stderr: string; exit_code: number }>(
-        'run_cmd_capture',
-        { cmd: errorState.cmd, cwd: tab.workingDirectory || null }
-      );
-      capturedOutput = `STDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}\nEXIT CODE: ${result.exit_code}`;
-    } catch { /* use buffered output as fallback */ }
+    const capturedOutput = errorState.output;
 
     // Build self-healing agent message
     const healPrompt = [
-      `The command \`${errorState.cmd}\` failed.`,
+      `Fix the failure from command \`${errorState.cmd}\`.`,
       ``,
       `Error output:`,
       `\`\`\``,
@@ -555,66 +591,10 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
       `2. Apply the minimal fix with edit_file`,
       `3. Run \`${errorState.cmd}\` again to verify`,
       `4. Repeat until it passes`,
-      `5. Commit if it passes`,
+      `5. Report the changes and actual verification results; do not commit unless requested`,
     ].join('\n');
 
-    const sessionId = `heal_${Date.now()}`;
-    const streamId = `heal_stream_${Date.now()}`;
-    let streamBuffer = '';
-    const localTools: Array<{ tool: string; args: string; result?: string }> = [];
-    setAiBlocks(prev => [...prev, { id: `heal_user_${Date.now()}`, role: 'user', content: `fix: ${errorState.cmd}` }]);
-    setAiBlocks(prev => [...prev, { id: streamId, role: 'assistant', content: '', streaming: '' }]);
-
-    const u1 = await listen<any>('agent-token', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      streamBuffer += payload.token;
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, streaming: streamBuffer + '█' } : b));
-    });
-    const u2 = await listen<any>('agent-tool-call', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      localTools.push({ tool: payload.tool, args: payload.args });
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, tools: [...localTools] } : b));
-    });
-    const u3 = await listen<any>('agent-tool-result', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      const idx = localTools.map(t => t.tool).lastIndexOf(payload.tool);
-      if (idx >= 0) localTools[idx].result = payload.result.slice(0, 500);
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, tools: [...localTools] } : b));
-    });
-    const u4 = await listen<any>('agent-done', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      const toolSec = localTools.length > 0
-        ? localTools.map(t => `🔧 ${t.tool}\n\`\`\`\n${(t.result ?? '').slice(0, 600)}\n\`\`\``).join('\n\n')
-        : '';
-      const final = toolSec && payload.answer.trim()
-        ? `${toolSec}\n\n${payload.answer.trim()}`
-        : toolSec || payload.answer.trim() || '✓ Done';
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, content: final, streaming: undefined, tools: undefined } : b));
-      setIsHealing(false);
-      u1(); u2(); u3(); u4(); u5(); u6();
-    });
-    const u5 = await listen<any>('agent-error', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, content: `❌ ${payload.error}`, streaming: undefined } : b));
-      setIsHealing(false);
-      u1(); u2(); u3(); u4(); u5(); u6();
-    });
-    // Discard the visible text from a failed attempt (self-correction/duplicate-call
-    // rejection) instead of letting it keep accumulating in streamBuffer — otherwise every
-    // discarded retry's narration piles up into one huge wall of near-duplicate text.
-    const u6 = await listen<{ session_id: string }>('agent-retry', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      streamBuffer = '';
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, streaming: '↻ retrying…' } : b));
-    });
-
-    await invoke('agent_chat_stream', {
-      message: healPrompt,
-      sessionId,
-      history: [],
-      cwd: (!tab.workingDirectory || tab.workingDirectory === '~') ? null : tab.workingDirectory,
-      context: `Shell: ${tab.shell}\nDirectory: ${tab.workingDirectory}`,
-    }).catch(() => { setIsHealing(false); });
+    startNativeRequest(healPrompt, `Fix: ${errorState.cmd}`, true);
   };
 
   // ── Block actions (Warp-style block list: re-run / ask AI about a block) ───
@@ -649,65 +629,7 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
       block.exitCode !== 0 ? `\nThis command failed — diagnose why and propose a fix.` : '',
     ].filter(Boolean).join('\n');
 
-    const sessionId = `block_ask_${Date.now()}`;
-    const streamId = `block_ask_stream_${Date.now()}`;
-    let streamBuffer = '';
-    const localTools: Array<{ tool: string; args: string; result?: string }> = [];
-    setAiBlocks(prev => [...prev, { id: `block_ask_user_${Date.now()}`, role: 'user', content: `Ask AI about: ${block.command}` }]);
-    setAiBlocks(prev => [...prev, { id: streamId, role: 'assistant', content: '', streaming: '' }]);
-    setIsAILoading(true);
-
-    const u1 = await listen<any>('agent-token', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      streamBuffer += payload.token;
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, streaming: streamBuffer + '█' } : b));
-    });
-    const u2 = await listen<any>('agent-tool-call', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      localTools.push({ tool: payload.tool, args: payload.args });
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, tools: [...localTools] } : b));
-    });
-    const u3 = await listen<any>('agent-tool-result', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      const idx = localTools.map(t => t.tool).lastIndexOf(payload.tool);
-      if (idx >= 0) localTools[idx].result = payload.result.slice(0, 500);
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, tools: [...localTools] } : b));
-    });
-    const u4 = await listen<any>('agent-done', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      const toolSec = localTools.length > 0
-        ? localTools.map(t => `🔧 ${t.tool}\n\`\`\`\n${(t.result ?? '').slice(0, 600)}\n\`\`\``).join('\n\n')
-        : '';
-      const final = toolSec && payload.answer.trim()
-        ? `${toolSec}\n\n${payload.answer.trim()}`
-        : toolSec || payload.answer.trim() || '✓ Done';
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, content: final, streaming: undefined, tools: undefined } : b));
-      setIsAILoading(false);
-      u1(); u2(); u3(); u4(); u5(); u6();
-    });
-    const u5 = await listen<any>('agent-error', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, content: `❌ ${payload.error}`, streaming: undefined } : b));
-      setIsAILoading(false);
-      u1(); u2(); u3(); u4(); u5(); u6();
-    });
-    // Discard failed-attempt text instead of accumulating it (see handleHeal for full rationale).
-    const u6 = await listen<{ session_id: string }>('agent-retry', ({ payload }) => {
-      if (payload.session_id !== sessionId) return;
-      streamBuffer = '';
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, streaming: '↻ retrying…' } : b));
-    });
-
-    await invoke('agent_chat_stream', {
-      message: prompt,
-      sessionId,
-      history: [],
-      cwd: (!tab.workingDirectory || tab.workingDirectory === '~') ? null : tab.workingDirectory,
-      context: `Shell: ${tab.shell}\nDirectory: ${block.cwd || tab.workingDirectory}`,
-    }).catch(() => {
-      setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, content: '❌ Failed to reach agent', streaming: undefined } : b));
-      setIsAILoading(false);
-    });
+    startNativeRequest(prompt, `Explain: ${block.command}`);
   };
 
   // ── Session memory — persist AI blocks to localStorage ────────────────────────
@@ -729,6 +651,7 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
   // Save session whenever aiBlocks changes
   useEffect(() => {
     if (aiBlocks.length === 0) return;
+    if (aiBlocks.some(block => block.streaming !== undefined)) return;
     try {
       // Keep last 50 blocks, strip streaming state
       const toSave = aiBlocks.slice(-50).map(b => ({ ...b, streaming: undefined, tools: undefined }));
@@ -738,36 +661,14 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
 
   // ── Ghost text prediction ──────────────────────────────────────────
   const [prediction, setPrediction] = useState('');
-  const predictDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Track history of shell commands for prediction
   const shellHistory = useRef<string[]>([]);
 
   // Trigger prediction on input change
   const triggerPrediction = (value: string) => {
-    if (predictDebounce.current) clearTimeout(predictDebounce.current);
     if (isAILoading) { setPrediction(''); return; }
-    // Only predict in shell mode or detecting (not AI queries)
     if (inputMode === 'ai') { setPrediction(''); return; }
-    predictDebounce.current = setTimeout(async () => {
-      try {
-        const result = await invoke<string | null>('predict_command', {
-          partialInput: value,
-          history: shellHistory.current.slice(0, 50),
-          cwd: tab.workingDirectory || '~',
-        });
-        // Only show if prediction extends the current input
-        if (result && result !== value && result.startsWith(value)) {
-          setPrediction(result);
-        } else if (result && !value) {
-          // Zero-input next-command suggestion
-          setPrediction(result);
-        } else {
-          setPrediction('');
-        }
-      } catch {
-        setPrediction('');
-      }
-    }, 80); // 80ms debounce — fast enough that badge updates before most Enter presses
+    setPrediction(predictFromHistory(value, shellHistory.current));
   };
 
   // Record completed shell commands into history for prediction
@@ -846,6 +747,7 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
 
   // Submit unified input
   const handleUnifiedSubmit = async () => {
+    if (activeAgent.current?.active) return;
     let text = unifiedInput.trim();
     if (!text) return;
 
@@ -853,7 +755,7 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
     const forceShell = text.startsWith('!');
     const forceAI = text.startsWith('*');
     if (forceShell) text = text.slice(1).trim();
-    if (forceAI) text = text.slice(1).trim();
+    if (forceAI && !text.startsWith('**')) text = text.slice(1).trim();
     if (!text) return;
 
     setUnifiedInput('');
@@ -893,88 +795,7 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
         setAiBlocks(prev => [...prev, { id: `err_${Date.now()}`, role: 'assistant', content: `❌ Shell error: ${e}` }]);
       }
     } else {
-      // Send to AI agent — show in AI blocks panel
-      const msgId = `msg_${Date.now()}`;
-      setAiBlocks(prev => [...prev, { id: msgId, role: 'user', content: text }]);
-      setIsAILoading(true);
-
-      const sessionId = `session_${Date.now()}`;
-      const streamId = `stream_${Date.now()}`;
-      let streamBuffer = '';
-      const localTools: Array<{ tool: string; args: string; result?: string }> = [];
-
-      setAiBlocks(prev => [...prev, { id: streamId, role: 'assistant', content: '', streaming: '' }]);
-
-      const u1 = await listen<{ session_id: string; token: string }>('agent-token', ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        streamBuffer += payload.token;
-        setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, streaming: streamBuffer + '█' } : b));
-      });
-      const u2 = await listen<{ session_id: string; tool: string; args: string }>('agent-tool-call', ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        localTools.push({ tool: payload.tool, args: payload.args });
-        setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, tools: [...localTools] } : b));
-      });
-      const u3 = await listen<{ session_id: string; tool: string; result: string }>('agent-tool-result', ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        const idx = localTools.map(t => t.tool).lastIndexOf(payload.tool);
-        if (idx >= 0) localTools[idx].result = payload.result.slice(0, 500);
-        setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, tools: [...localTools] } : b));
-      });
-      const u4 = await listen<{ session_id: string; answer: string }>('agent-done', ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        const toolSection = localTools.length > 0
-          ? localTools.map(t => `🔧 ${t.tool}\n\`\`\`\n${(t.result ?? '').slice(0, 800)}\n\`\`\``).join('\n\n')
-          : '';
-        const final = toolSection && payload.answer.trim()
-          ? `${toolSection}\n\n${payload.answer.trim()}`
-          : toolSection || payload.answer.trim() || '✓ Done';
-        setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, content: final, streaming: undefined, tools: undefined } : b));
-        setIsAILoading(false);
-        u1(); u2(); u3(); u4(); u5(); u6();
-      });
-      const u5 = await listen<{ session_id: string; error: string }>('agent-error', ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, content: `❌ ${payload.error}`, streaming: undefined } : b));
-        setIsAILoading(false);
-        u1(); u2(); u3(); u4(); u5(); u6();
-      });
-      // Discard failed-attempt text (self-correction/duplicate-call rejection) instead of
-      // letting it keep accumulating in streamBuffer — otherwise every discarded retry's
-      // narration piles up into one huge wall of near-duplicate text visible to the user.
-      const u6 = await listen<{ session_id: string }>('agent-retry', ({ payload }) => {
-        if (payload.session_id !== sessionId) return;
-        streamBuffer = '';
-        setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, streaming: '↻ retrying…' } : b));
-      });
-
-      // Build block context from recent terminal blocks
-      const recentBlocks: any[] = (tab as any).recentBlocks ?? [];
-      const failed = recentBlocks.filter((b: any) => b.exitCode !== 0);
-      const blockCtx = [...failed, ...recentBlocks.filter((b: any) => b.exitCode === 0)]
-        .slice(0, 3)
-        .map((b: any) => `$ ${b.command}\n${b.output.slice(0, 1000)}\n(exit ${b.exitCode})`)
-        .join('\n\n');
-      const context = [
-        `Shell: ${tab.shell}`, `Directory: ${tab.workingDirectory}`,
-        blockCtx ? `\nRecent terminal output:\n${blockCtx}` : ''
-      ].filter(Boolean).join('\n');
-
-      const history = aiBlocks
-        .filter(b => b.role === 'user' || b.role === 'assistant')
-        .slice(-20)
-        .map(b => ({ role: b.role, content: b.content }));
-
-      await invoke('agent_chat_stream', {
-        message: text, sessionId,
-        history,
-        // Resolve '~' to null so Rust uses the actual home directory
-        cwd: (!tab.workingDirectory || tab.workingDirectory === '~') ? null : tab.workingDirectory,
-        context,
-      }).catch(() => {
-        setAiBlocks(prev => prev.map(b => b.id === streamId ? { ...b, content: '❌ Failed to reach agent', streaming: undefined } : b));
-        setIsAILoading(false);
-      });
+      startNativeRequest(text);
     }
   };
 
@@ -1193,7 +1014,11 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
                 📋 Blocks{tab.recentBlocks.length > 0 ? ` (${tab.recentBlocks.length})` : ''}
               </button>
             </div>
-            <span style={{ fontSize: 10, color: '#4b5563', fontFamily: 'monospace' }}>{agentModel}</span>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+              {activeAgent.current?.active && <button onClick={() => { void activeAgent.current?.cancel(); }}
+                style={{ color: '#fca5a5', background: 'transparent', border: '1px solid #7f1d1d', borderRadius: 4, padding: '2px 8px' }}>Stop</button>}
+              <span style={{ fontSize: 10, color: '#4b5563', fontFamily: 'monospace' }}>{agentModel}</span>
+            </div>
           </div>
 
           {/* Input row */}
@@ -1242,14 +1067,14 @@ export const TerminalWithAI: React.FC<TerminalWithAIProps> = ({ tab }) => {
                 placeholder={prediction ? '' : (inputMode === 'shell' ? 'Shell command…' : inputMode === 'ai' ? 'Ask NexusAI…' : 'Type a command or ask AI…')}
                 style={{ flex: 1, background: 'transparent', border: 'none', outline: 'none', color: '#f9fafb', fontSize: 13, fontFamily: 'monospace', position: 'relative' }}
                 autoFocus
-                disabled={isAILoading}
+                disabled={isAILoading || isHealing}
               />
             </div>
             <span style={{ fontSize: 10, color: '#4b5563' }}>{'! shell · * ai · ** deep · > webui · @file'}</span>
             {/* Camera button — capture screen + ask vision AI */}
             <button
               onClick={() => handleScreenshot()}
-              disabled={isAILoading}
+              disabled={isAILoading || isHealing}
               title="Capture screen and analyze with llama3.2-vision:11b"
               style={{
                 flexShrink: 0, background: 'none', border: 'none', cursor: 'pointer',

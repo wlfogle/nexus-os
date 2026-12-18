@@ -1,5 +1,76 @@
 # 🏗️ NexusTerminal - Technical Architecture
 
+## Current NexusOS model-routing integration (2026-11-23)
+The canonical application is `packages/nexus-terminal` in the NexusOS monorepo.
+Its model policy is now shared code at `core/ai/nexus-ai-routing`, consumed through
+a Cargo path dependency. `src-tauri/src/model_router.rs` is the Terminal adapter,
+not another independent model registry.
+
+### Policy and transport
+- The default shared crate is `no_std` + `alloc`, with no network or desktop dependencies.
+- Its optional `ollama` feature supplies a host-side inventory adapter. It reads
+  `/api/tags`, `/api/show`, and `/api/ps`; discovery never runs inference, loads a
+  model, downloads weights, or manages an inference service.
+- Installed capability metadata determines eligibility. Agent roles always require
+  native tool support; embedding-only or completion-only models cannot become agents.
+  Vision and embedding roles require their respective declared capabilities.
+- Model names include exact installed tags. A missing tag is an error, not permission
+  to substitute another size of the same family. Missing/malformed capabilities fail closed.
+- Request intent uses deterministic task hints, not an extra classifier LLM. Routine
+  tasks prefer a suitable resident model; cold fast requests prefer smaller models.
+  Code/deep roles use model size as a capacity heuristic within the configured budget;
+  this is not a measured ranking of reasoning quality.
+- The default weight-file budget is 8 GiB. `NEXUS_AI_MAX_MODEL_BYTES` sets a positive
+  byte limit. This bounds weight selection, not total VRAM usage or KV-cache memory.
+- Metadata is cached for 60 seconds, residency for 5 seconds, and discovery failures
+  for 5 seconds. Concurrent tabs share an endpoint-specific refresh. Capability
+  discovery is limited to four simultaneous metadata requests and an eight-second deadline.
+
+### Terminal execution
+Both `agent_chat` and `agent_chat_stream` select at task submission. The selected
+model stays fixed across the agent's tool loop. Code-analysis/autofix tools reuse
+that task's model and endpoint rather than loading a second coding model.
+The `**` prefix requests the deep role; it no longer assumes an installed 70B model.
+Vision calls use the same policy and no longer forcibly unload the agent model
+before and after every image request.
+
+The frontend displays `agent-model` events scoped to the owning tab. Typing
+completion is synchronous history lookup with no backend/model call. The explicit
+`predict_command` API retains optional AI prediction via `useAi: true`; its default
+is history-only. Full-page DOM mutation/layout scanning and per-token conversation
+storage writes have been removed from the rendering path.
+
+Operator model overrides remain available: `AGENT_MODEL`, `AGENT_TOOL_MODEL`,
+`AGENT_CODE_MODEL`, `AGENT_ANALYSIS_MODEL`, `AGENT_DEEP_MODEL`, `AGENT_FAST_MODEL`,
+`VISION_MODEL`, and `EMBED_MODEL`. `OLLAMA_MODEL` is the legacy chat override.
+Overrides must satisfy the task's capabilities and weight budget. Text-only coding
+overrides do not replace a tool coordinator. API-key presence alone no longer
+activates cloud routing: the existing Anthropic path requires the explicit
+`NEXUS_AI_PROVIDER=anthropic` setting. Its separate provider behavior is not proof
+of local agent/runtime parity.
+
+### Native NexusOS boundary
+This refactor shares decision policy; it does not invent a host-accessible
+`nexus.ai` HTTP endpoint or issue native microkernel syscalls from a Linux Tauri app.
+`userspace/nexus-ai` remains a separate native IPC consumer and has not been wired
+to this policy. `core/services/orchestrator.py` is a host-management API, not an
+existing model-routing service. Native transport integration requires its own
+verified implementation. Kernel/ring-3 and installer readiness are not established
+by these desktop tests.
+
+### Verification
+The shared crate has offline policy/cache/fake-server tests and compiles without
+default features. Its strict Clippy check passes. A metadata-only smoke test against
+the installed local inventory selected `qwen3.5:4b` for fast work and `qwen3.5:9b`
+for code/deep work; `/api/ps` remained empty. Frontend type-check, 60 Vitest tests,
+Vite build, and Rust `cargo check --all-targets` pass. Existing unrelated Rust/CSS
+warnings remain. This is not yet a rebuilt/installed desktop bundle or a live
+agent-tool workflow verification.
+
+## Earlier application design
+The sections below contain earlier design sketches. They are not evidence that
+every component or advertised integration has been implemented and verified.
+
 ## 🎯 Overview
 
 NexusTerminal is built with a modern, scalable architecture designed to handle advanced AI capabilities, multi-tab terminal management, and future extensibility. The system is optimized for high-performance systems like yours (32-core i9, RTX 4080, 62.5GB RAM) to deliver unparalleled terminal experiences.

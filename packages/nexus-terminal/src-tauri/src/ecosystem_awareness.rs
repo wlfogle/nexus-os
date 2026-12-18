@@ -920,19 +920,12 @@ impl Default for EcosystemAwareness {
 
 impl EcosystemAwareness {
     pub async fn new() -> Result<Self> {
-        let learning_engine = AdaptiveLearningEngine::new().await?;
-        let state = EcosystemState::collect_initial_state().await?;
-        
-        Ok(Self {
-            current_state: Arc::new(RwLock::new(state)),
-            learning_engine: Arc::new(RwLock::new(learning_engine)),
-            monitoring_tasks: Vec::new(),
-            adaptation_engine: AdaptationEngine::new(),
-        })
+        Ok(Self::default())
     }
 
     pub async fn get_comprehensive_context(&self) -> Result<ComprehensiveContext> {
-        let state = self.current_state.read().await.clone();
+        let state = EcosystemState::collect_initial_state().await?;
+        *self.current_state.write().await = state.clone();
         let learning = self.learning_engine.read().await;
         
         let predictions = learning.predict_next_actions(&state).await?;
@@ -1829,7 +1822,9 @@ impl EcosystemState {
 
     async fn collect_environment_state() -> Result<EnvironmentState> {
         Ok(EnvironmentState {
-            environment_variables: std::env::vars().collect(),
+            environment_variables: ["SHELL", "TERM", "COLORTERM", "LANG", "XDG_SESSION_TYPE", "DESKTOP_SESSION"]
+                .into_iter().filter_map(|name| std::env::var(name).ok().map(|value| (name.to_string(), value)))
+                .collect(),
             path_directories: std::env::var("PATH")
                 .unwrap_or_default()
                 .split(':')

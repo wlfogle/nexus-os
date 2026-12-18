@@ -6,11 +6,9 @@ yarn-error.log*
 
 # Rust
 /target/
-Cargo.lock
 
 # Tauri
 /src-tauri/target/
-/src-tauri/Cargo.lock
 
 # Build outputs
 /dist/
