@@ -20,6 +20,28 @@ Do not record transient tool failures or unverified guesses.
 **Prevention:** Study home material alongside current repositories and their history first. Extend existing tools, recover useful behavior separately from reference preservation, and never classify by age alone.
 **Verification:** Librarian comparisons cite current repository files, keep ambiguous findings unresolved, and require human approval for all moves. Historical originals remain reference material.
 
+### [2026-11-23] Treating kernel milestone notes as verified readiness
+**Mistake:** Carried forward documented ring-3 completion claims while the user reports that milestone has not passed.
+**Root cause:** Historical progress reports were not tied to a reproduced boot and syscall validation for the current target.
+**Prevention:** Treat ring-3 readiness as unverified until reproduced. Finish Nexus Terminal first; the next installer target is Bahamut's SD-card system and must be a full installable image, not merely a live boot.
+**Verification:** Preserve target-specific boot logs and verify installation onto disposable media, then independent boot without the installer. Do not infer native readiness from desktop builds.
+
+### [2026-11-23] Using ambiguous patch context in the large command entry point
+**Mistake:** A short repeated closing-brace context briefly placed a provider-guard return in the unrelated suggestions handler; corrected before validation.
+**Root cause:** The patch did not include the unique surrounding function/call.
+**Prevention:** Anchor changes in `main.rs` to unique function or call context, and inspect the resulting diff immediately.
+**Verification:** Production and test-target compilation must pass after the correction; review the modified handlers, not just tool success messages.
+
+### [2026-11-23] Treating a plausible follow-up as an exact execution receipt
+**Mistake:** The local Nexus assistant correctly repaired the calculator fixture and recalled its verification command, but regenerated a shortened workflow marker instead of quoting the actual one.
+**Root cause:** Natural-language regeneration is not an exact copy of execution evidence, even when the correct result exists in the conversation.
+**Prevention:** Compare quoted identifiers with captured tool output; keep factual-recall checks separate from successful code tests. Do not declare full workflow parity from a plausible explanation.
+**Verification:** The single-tab task's strict conversation gate returns failure for this run despite all three protected calculator tests passing. Preserve that regression until evidence fidelity is corrected.
+**Correction (2026-12-17):** Native command receipts now render captured evidence
+verbatim and reject unsupported identifier claims. The original failure remains
+an automated regression; a fresh desktop run passed the unchanged strict
+fixture/conversation gate. This does not certify every UI interaction.
+
 ### [2026-11-12] Structured Ollama responses consumed by thinking
 **Mistake:** A real Librarian idea assessment received no final JSON with the existing 700-token request budget.
 **Root cause:** Installed `qwen3.5:9b` advertises thinking enabled by default; reasoning and the final response are separate fields.

@@ -12,6 +12,13 @@ use chrono::Timelike;
 use tracing::info;
 
 mod agent;
+mod agent_history;
+mod agent_runtime;
+mod agent_tasks;
+mod agent_process;
+mod agent_tools;
+mod agent_evidence;
+mod agent_transport;
 mod ai;
 mod model_router;
 mod fix_engine;
@@ -60,6 +67,16 @@ struct AppState {
     analytics_engine: Arc<RwLock<analytics::AnalyticsEngine>>,
     cloud_manager: Arc<RwLock<cloud_integration::CloudIntegrationManager>>,
     ecosystem_awareness: Arc<RwLock<ecosystem_awareness::EcosystemAwareness>>,
+}
+
+#[tauri::command]
+async fn cancel_agent_task(session_id: String, app: tauri::AppHandle) -> Result<(), String> {
+    agent_tasks::cancel(&session_id)?;
+    let _ = app.emit("agent-error", agent::AgentErrorEvent {
+        session_id,
+        error: "Cancelled by the user. Completed operations were not rolled back.".into(),
+    });
+    Ok(())
 }
 
 // AI-related commands
@@ -2481,18 +2498,22 @@ async fn agent_chat(
 ) -> Result<agent::AgentResponse, String> {
     let config = state.config.read().await;
     let ollama_url = config.ai.ollama_url.clone();
-    let model = config.ai.agent_model.clone();  // use tool-use optimised model
     drop(config);
+    let endpoint = select_agent_endpoint(&message, &ollama_url).await?.0;
 
     let working_dir = cwd.unwrap_or_else(|| {
         std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "/".to_string())
     });
+    let automatic_context = gather_project_context(&working_dir).await?;
+    let context = Some(match context {
+        Some(context) => format!("{context}\n\n{automatic_context}"),
+        None => automatic_context,
+    });
 
-    agent::run_agent(
-        &ollama_url,
-        &model,
+    agent::run_agent_on(
+        &endpoint,
         &message,
         history,
         &working_dir,
@@ -2503,6 +2524,18 @@ async fn agent_chat(
 }
 
 // ── Agent chat (streaming via Tauri events) ───────────────────────────────────
+async fn select_agent_endpoint(message: &str, local: &str)
+    -> Result<(agent_transport::Endpoint, &'static str, &'static str), String>
+{
+    if let Some(model) = agent_transport::cloud_model()? {
+        return Ok((agent_transport::Endpoint::configured(local, &model)?,
+            "cloud", "Explicit user-provided cloud endpoint"));
+    }
+    let decision = model_router::select_agent(message, local).await?;
+    Ok((agent_transport::Endpoint::ollama(local, &decision.model)?,
+        decision.task.as_str(), decision.reason))
+}
+
 /// Fire-and-forget: returns immediately, streams events to frontend.
 /// Automatically gathers build/git context so "fix it" has something to fix.
 #[tauri::command]
@@ -2527,72 +2560,80 @@ async fn agent_chat_stream(
     });
 
     // IMPORTANT: return Ok(()) immediately so the Tauri command doesn't block.
-    // If ANTHROPIC_API_KEY is set, route through Claude API for full capability
-    if let Ok(api_key) = std::env::var("ANTHROPIC_API_KEY") {
+    // A credential's presence is not consent to bypass NexusOS local routing.
+    if std::env::var("NEXUS_AI_PROVIDER").as_deref() == Ok("anthropic") {
+      if let Ok(api_key) = std::env::var("ANTHROPIC_API_KEY") {
         if !api_key.is_empty() {
             let claude_model = std::env::var("CLAUDE_MODEL")
                 .unwrap_or_else(|_| "claude-sonnet-4-5".to_string());
-            tokio::spawn(async move {
+            agent_tasks::spawn(session_id.clone(), async move {
                 let _ = app.emit("agent-token", agent::AgentTokenEvent {
                     session_id: session_id.clone(),
                 token: format!("[\u{2601} Claude \u{2014} {}]\n", claude_model),
                 });
                 call_claude_api(&app, &session_id, &api_key, &claude_model, &message, history).await;
-            });
+            })?;
             return Ok(());
         }
+      }
+      return Err("Anthropic provider requires a configured ANTHROPIC_API_KEY".to_string());
     }
 
     // > prefix = Open WebUI mode: route through Open WebUI's OpenAI-compatible API
     //   gives access to RAG knowledge bases, web search, plugins, voice, image gen
-    if message.starts_with('>') && !message.starts_with(">>|") {
+    if std::env::var("NEXUS_AI_PROVIDER").as_deref() != Ok("openai_compatible")
+        && message.starts_with('>') && !message.starts_with(">>|") {
         let webui_url = std::env::var("OPENWEBUI_URL").unwrap_or_else(|_| "http://192.168.12.30:8088".to_string());
         let webui_model = std::env::var("OPENWEBUI_MODEL").unwrap_or_else(|_| model.clone());
         let clean_msg = message.trim_start_matches('>').trim().to_string();
-        tokio::spawn(async move {
+        agent_tasks::spawn(session_id.clone(), async move {
             let _ = app.emit("agent-token", agent::AgentTokenEvent {
                 session_id: session_id.clone(),
                 token: format!("[🌐 Open WebUI — {}]\n", webui_model),
             });
             call_openwebui(&app, &session_id, &webui_url, &webui_model, &clean_msg, history).await;
-        });
+        })?;
         return Ok(());
     }
 
-    // ** prefix = deep mode: use llama3.3:70b for complex tasks (slow but very capable)
-    let (message, model) = if message.starts_with("**") {
-        let deep_model = std::env::var("AGENT_DEEP_MODEL").unwrap_or_else(|_| "llama3.3:70b".to_string());
-        (message.trim_start_matches("**").trim().to_string(), deep_model)
-    } else {
-        (message, model)
-    };
-
-    // @filename injection: replace @path/to/file with the file contents
-    let message = if message.contains('@') {
-        inject_file_references(&message).await
-    } else {
-        message
-    };
-
-    let is_sys_optimize = is_system_optimize_request(&message);
     // NOTE: No pre-flight cargo check / npm build here.
     // Warp's approach (ref: crates/ai/src/agent/action/mod.rs RequestCommandOutput):
     // the agent calls run_cmd with 'cargo check' itself as a tool call on the
     // existing PTY. Running builds before the LLM starts created a 26-second
     // stall AND caused a race condition that spawned a second PTY session.
 
-    tokio::spawn(async move {
-        // System optimization: pre-collect all metrics so model acts on numbers, not guesses
-        let message = if is_sys_optimize {
-            let _ = app.emit("agent-token", agent::AgentTokenEvent {
-                session_id: session_id.clone(),
-                token: "⏳ Collecting system metrics…\n".to_string(),
-            });
-            build_system_optimize_prompt(&message).await
-        } else { message };
-
+    agent_tasks::spawn(session_id.clone(), async move {
+        let (endpoint, task, reason) = match select_agent_endpoint(&message, &ollama_url).await {
+            Ok(decision) => decision,
+            Err(error) => {
+                let _ = app.emit("agent-error", agent::AgentErrorEvent {
+                    session_id,
+                    error,
+                });
+                return;
+            }
+        };
+        let _ = app.emit("agent-model", serde_json::json!({
+            "session_id": session_id,
+            "model": endpoint.model(),
+            "task": task,
+            "reason": reason,
+        }));
+        let message = message.trim().to_string();
+        // Expensive attachment work belongs inside the submitted background task.
+        let message = if message.contains('@') {
+            inject_file_references(&message).await
+        } else {
+            message
+        };
         // Auto-gather context (also in background)
-        let auto_context = gather_project_context(&working_dir).await;
+        let auto_context = match gather_project_context(&working_dir).await {
+            Ok(context) => context,
+            Err(error) => {
+                let _ = app.emit("agent-error", agent::AgentErrorEvent { session_id, error });
+                return;
+            }
+        };
         let full_context = match (context, auto_context.as_str()) {
             (Some(c), ac) if !ac.is_empty() => Some(format!("{c}\n\n{ac}")),
             (Some(c), _) => Some(c),
@@ -2603,14 +2644,13 @@ async fn agent_chat_stream(
         agent::run_agent_streaming(
             app,
             session_id,
-            &ollama_url,
-            &model,
+            &endpoint,
             &message,
             history,
             &working_dir,
             full_context.as_deref(),
         ).await;
-    });
+    })?;
 
     Ok(())
 }
@@ -2778,111 +2818,6 @@ async fn call_openwebui(
     });
 }
 
-/// Detect system optimization requests
-fn is_system_optimize_request(message: &str) -> bool {
-    let m = message.to_lowercase();
-    (m.contains("optim") || m.contains("tune") || m.contains("clean") || m.contains("speed up") || m.contains("slow"))
-    && (m.contains("system") || m.contains("memory") || m.contains("ram") || m.contains("swap") || m.contains("cpu") || m.contains("disk"))
-    || (m.contains("scan") && (m.contains("system") || m.contains("optim")))
-    || m.contains("scan system and optim")
-    || m.contains("too much swap") || m.contains("running slow")
-}
-
-/// Execute system optimizations directly and return real before/after numbers to the model.
-/// We do the actual work in Rust — the model only summarizes the results.
-async fn build_system_optimize_prompt(_original: &str) -> String {
-    let run = |cmd: &str| {
-        let cmd = cmd.to_string();
-        async move {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                tokio::process::Command::new("sh").arg("-c").arg(&cmd).output()
-            ).await.ok().and_then(|r| r.ok())
-             .map(|o| format!("{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)))
-             .unwrap_or_default()
-        }
-    };
-
-    let mut report = String::new();
-    report.push_str("=== SYSTEM OPTIMIZATION REPORT ===\n\n");
-
-    // --- BEFORE ---
-    let before_free = run("free -h").await;
-    let swappiness_before = run("cat /proc/sys/vm/swappiness").await;
-    let ollama_models = run("ollama ps 2>/dev/null || echo '(none loaded)'").await;
-    let top_mem = run("ps aux --sort=-%mem | head -8").await;
-
-    report.push_str("BEFORE:\n");
-    report.push_str(&format!("{}", before_free.trim()));
-    report.push_str(&format!("\nvm.swappiness: {}", swappiness_before.trim()));
-    report.push_str(&format!("\nOllama loaded: {}", ollama_models.trim()));
-    report.push_str(&format!("\nTop RAM consumers:\n{}", top_mem.trim()));
-    report.push_str("\n\n");
-
-    // --- ACTIONS ---
-    let mut actions: Vec<String> = Vec::new();
-
-    // Check passwordless sudo access by testing an actual NOPASSWD command.
-    // "sudo -n true" fails because "true" is not in /etc/sudoers.d/nexus-terminal.
-    // We test "sysctl -n vm.swappiness" (read-only) which IS in the sudoers file.
-    // NEVER use pkexec — it spawns GUI dialogs that can crash the desktop session.
-    let has_sudo = run("sudo -n sysctl -n vm.swappiness 2>/dev/null && echo ok").await.contains("ok");
-
-    if !has_sudo {
-        actions.push("⚠ No passwordless sudo available. To enable system optimization:\n  sudo visudo -f /etc/sudoers.d/nexus-terminal\n  Add: loufogle ALL=(ALL) NOPASSWD: /usr/sbin/sysctl, /sbin/swapoff, /sbin/swapon, /bin/sh -c echo*".to_string());
-    } else {
-        // 1. Fix swappiness if > 10
-        let swappiness: u32 = swappiness_before.trim().parse().unwrap_or(60);
-        if swappiness > 10 {
-            let r = run(&format!("sudo sysctl -w vm.swappiness=10")).await;
-            actions.push(format!("✅ vm.swappiness {} → 10: {}", swappiness, r.trim()));
-            // Make permanent across reboots
-            let _ = run("sudo sh -c 'grep -q vm.swappiness /etc/sysctl.conf && sed -i s/vm.swappiness.*/vm.swappiness=10/ /etc/sysctl.conf || echo vm.swappiness=10 >> /etc/sysctl.conf'").await;
-        } else {
-            actions.push(format!("✔ vm.swappiness already {}: no change", swappiness));
-        }
-
-        // 2. Flush swap to RAM if significant swap in use and enough RAM available
-        let swap_used_kb: u64 = run("grep SwapFree /proc/meminfo | awk '{print $2}'").await
-            .trim().parse().unwrap_or(0);
-        let swap_total_kb: u64 = run("grep SwapTotal /proc/meminfo | awk '{print $2}'").await
-            .trim().parse().unwrap_or(0);
-        let mem_available_kb: u64 = run("grep MemAvailable /proc/meminfo | awk '{print $2}'").await
-            .trim().parse().unwrap_or(0);
-        let swap_in_use_kb = swap_total_kb.saturating_sub(swap_used_kb);
-
-        if swap_in_use_kb > 1_000_000 && mem_available_kb > 4_000_000 {
-            let r = run("sudo swapoff -a && sudo swapon -a").await;
-            actions.push(format!("✅ Flushed {}GB of swap back to RAM: {}",
-                swap_in_use_kb / 1_000_000, if r.trim().is_empty() { "OK" } else { r.trim() }));
-        } else if swap_in_use_kb == 0 {
-            actions.push("✔ No swap in use: skip swapoff".to_string());
-        } else {
-            actions.push(format!("⚠ {}MB swap in use but only {}MB RAM available: skip swapoff (unsafe)",
-                swap_in_use_kb / 1024, mem_available_kb / 1024));
-        }
-
-        // 3. Drop page cache (use tee — sudo sh -c is not in sudoers and would block)
-        let r = run("sync && echo 1 | sudo tee /proc/sys/vm/drop_caches").await;
-        actions.push(format!("✅ Dropped page cache: {}", if r.trim().is_empty() { "OK" } else { r.trim() }));
-    }
-
-    report.push_str("ACTIONS TAKEN:\n");
-    for a in &actions { report.push_str(&format!("  {a}\n")); }
-    report.push('\n');
-
-    // --- AFTER ---
-    let after_free = run("free -h").await;
-    report.push_str("AFTER:\n");
-    report.push_str(after_free.trim());
-    report.push_str("\n\n");
-
-    report.push_str("Summarize the results in 2-3 sentences. State exact before/after numbers from the data above. Mention what was done and the net improvement.");
-    report
-}
-
 /// Replace @path/to/file or @/path/to/image.png with file content or vision analysis.
 /// Text files: inject content inline.
 /// Images (png/jpg/gif/webp/bmp): analyze with qwen3.5:9b and inject description.
@@ -2931,7 +2866,7 @@ async fn inject_file_references(message: &str) -> String {
             match tokio::fs::read_to_string(path).await {
                 Ok(content) => {
                     let truncated = if content.len() > 16_000 {
-                        format!("{}\n[... truncated at 16KB ...]", &content[..16_000])
+                        format!("{}\n[... truncated at 16KB ...]", crate::agent_runtime::text_prefix(&content, 16_000))
                     } else { content };
                     format!("\n=== @{} ===\n```\n{}\n```\n", path, truncated)
                 }
@@ -2947,7 +2882,7 @@ async fn inject_file_references(message: &str) -> String {
 /// Automatically gather project context: WARP.md rules + git status.
 /// Mirrors Warp's ProjectContextModel (crates/ai/src/project_context/model.rs)
 /// which walks up the directory tree looking for WARP.md / AGENTS.md files.
-async fn gather_project_context(cwd: &str) -> String {
+async fn gather_project_context(cwd: &str) -> Result<String, String> {
     let mut parts: Vec<String> = Vec::new();
 
     // Inject ~/.nexus/context.md — persistent infrastructure/rules context
@@ -2959,27 +2894,10 @@ async fn gather_project_context(cwd: &str) -> String {
         }
     }
 
-    // Walk up from cwd looking for WARP.md / AGENTS.md — same as Warp's ProjectContextModel.
-    // These files tell the agent exactly how to work with the current project.
-    let mut dir = std::path::Path::new(cwd).to_path_buf();
-    let mut warp_rules_found = false;
-    for _ in 0..6 { // max 6 levels up
-        for name in &["WARP.md", "warp.md", "AGENTS.md", "agents.md"] {
-            let rule_path = dir.join(name);
-            if let Ok(content) = tokio::fs::read_to_string(&rule_path).await {
-                if !content.trim().is_empty() && !warp_rules_found {
-                    let truncated = if content.len() > 8_000 {
-                        format!("{}\n[... truncated ...]", &content[..8_000])
-                    } else {
-                        content
-                    };
-                    parts.push(format!("=== {} (project rules) ===\n{}", rule_path.display(), truncated.trim()));
-                    warp_rules_found = true;
-                }
-            }
-        }
-        if !dir.pop() { break; }
-    }
+    let rule_directory = std::path::PathBuf::from(cwd);
+    let rules = tokio::task::spawn_blocking(move || agent_runtime::read_project_rules(&rule_directory))
+        .await.map_err(|error| format!("Project rule reader failed: {error}"))??;
+    if !rules.is_empty() { parts.push(rules); }
 
     // Project type detection — tell the agent exactly what kind of project this is
     let has_cargo = std::path::Path::new(cwd).join("Cargo.toml").exists();
@@ -2995,9 +2913,10 @@ async fn gather_project_context(cwd: &str) -> String {
     parts.push(format!("=== project type ===\n{}", project_type));
 
     // Git status
-    if let Ok(out) = tokio::process::Command::new("git")
-        .args(["-C", cwd, "status", "--short", "--branch"])
-        .output().await
+    if let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(3),
+        tokio::process::Command::new("git")
+            .args(["-C", cwd, "--no-pager", "status", "--short", "--branch"])
+            .kill_on_drop(true).output()).await
     {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !s.is_empty() {
@@ -3005,14 +2924,13 @@ async fn gather_project_context(cwd: &str) -> String {
         }
     }
 
-    parts.join("\n\n")
+    Ok(parts.join("\n\n"))
 }
 
 // ── Agent model query ─────────────────────────────────────────────────────────
 #[tauri::command]
-async fn get_agent_model(state: State<'_, AppState>) -> Result<String, String> {
-    let config = state.config.read().await;
-    Ok(config.ai.agent_model.clone())
+async fn get_agent_model() -> Result<String, String> {
+    Ok("Auto · NexusOS".to_string())
 }
 
 /// Deliver the user's answer to a paused ask_user tool call.
@@ -3038,9 +2956,9 @@ async fn scan_and_fix(
     let config = state.config.read().await;
     let ollama_url = config.ai.ollama_url.clone();
     drop(config);
-    tokio::spawn(async move {
+    agent_tasks::spawn(session_id.clone(), async move {
         fix_engine::scan_and_fix(app, session_id, scan_path, ollama_url).await;
-    });
+    })?;
     Ok(())
 }
 
@@ -3054,7 +2972,7 @@ async fn get_model_for_task(
     let config = state.config.read().await;
     let ollama_url = config.ai.ollama_url.clone();
     drop(config);
-    Ok(model_router::select_model_by_name(&task, &ollama_url).await)
+    model_router::select_model_by_name(&task, &ollama_url).await
 }
 
 // ── run_cmd_capture — run a command and return stdout/stderr/exit_code ─────────
@@ -3092,12 +3010,13 @@ async fn predict_command(
     partial_input: String,
     history: Vec<String>,
     cwd: String,
+    use_ai: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
     let config = state.config.read().await;
     let ollama_url = config.ai.ollama_url.clone();
     drop(config);
-    Ok(prediction::predict_command(&partial_input, &history, &cwd, &ollama_url).await)
+    Ok(prediction::predict_command(&partial_input, &history, &cwd, &ollama_url, use_ai.unwrap_or(false)).await)
 }
 
 // ── ML input classifier fallback (Warp's bert_tiny ONNX model, AGPL-3.0) ────────────
@@ -3450,15 +3369,8 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    // Initialize Ollama configuration at startup
-    println!("🔧 Configuring Ollama at startup...");
-    if let Err(e) = ollama_config::ensure_ollama_configured().await {
-        eprintln!("⚠️  Ollama configuration failed: {}", e);
-        eprintln!("   The application will continue, but AI features may be limited.");
-    }
-
     // Initialize application state
-    let config = AppConfig::load().unwrap_or_else(|e| {
+    let mut config = AppConfig::load().unwrap_or_else(|e| {
         eprintln!("Warning: Failed to load config, using defaults: {}", e);
         AppConfig::default()
     });
@@ -3471,6 +3383,7 @@ async fn main() {
     let ai_service = match AIService::new(&config.ai).await {
         Ok(service) => {
             println!("✅ AI service initialized successfully");
+            config.ai = service.config.clone();
             service
         }
         Err(e) => {
@@ -3479,7 +3392,6 @@ async fn main() {
             AIService::default()
         }
     };
-    
     let optimized_ai_service = match OptimizedAIService::new(&config.ai).await {
         Ok(service) => service,
         Err(e) => {
@@ -3799,6 +3711,7 @@ async fn main() {
             agent_chat_stream,
             get_agent_model,
             answer_agent_question,
+            cancel_agent_task,
             // Fix engine + model router
             scan_and_fix,
             get_model_for_task,
@@ -3819,41 +3732,4 @@ async fn main() {
             std::process::exit(1);
         })
         .expect("Failed to run Tauri application");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_system_optimize_request;
-
-    // NOTE: `is_scan_fix_request` (and its "pre-flight cargo check / npm build" path) was
-    // deliberately removed — see the comment above `agent_chat_stream`'s `is_sys_optimize`
-    // check: running builds before the LLM starts caused a 26s stall and a PTY race
-    // condition. Its tests (scan_fix_matches_fix_errors, scan_fix_does_not_match_system_optimize,
-    // no_double_trigger_on_hardware_info_optimize) were removed along with it since they
-    // referenced a function that no longer exists.
-
-    // ── is_system_optimize_request ───────────────────────────────────────────
-    // Must trigger the Rust-executed system optimization path.
-
-    #[test]
-    fn system_optimize_matches_standard_requests() {
-        assert!(is_system_optimize_request("scan system and optimize"));
-        assert!(is_system_optimize_request("optimize memory usage"));
-        assert!(is_system_optimize_request("optimize the system"));
-        assert!(is_system_optimize_request("clean up disk space"));
-        assert!(is_system_optimize_request("too much swap"));
-        assert!(is_system_optimize_request("running slow"));
-        assert!(is_system_optimize_request("speed up the system"));
-        assert!(is_system_optimize_request("tune memory"));
-    }
-
-    #[test]
-    fn system_optimize_does_not_match_code_requests() {
-        assert!(!is_system_optimize_request("fix the code"));
-        assert!(!is_system_optimize_request("list files"));
-        assert!(!is_system_optimize_request("check errors"));
-        assert!(!is_system_optimize_request("git status"));
-        assert!(!is_system_optimize_request("explain rust"));
-    }
-
 }

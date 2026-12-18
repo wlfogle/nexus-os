@@ -32,23 +32,6 @@ pub fn resize_for_vision(data: &[u8]) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(&jpeg_buf))
 }
 
-/// Tell Ollama to unload a model from VRAM immediately (keep_alive=0).
-/// Call this before loading the vision model to ensure there is enough VRAM.
-/// Fire-and-forget — errors are silently ignored since this is best-effort.
-async fn unload_model(ollama_url: &str, model: &str) {
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build() { Ok(c) => c, Err(_) => return };
-    let _ = client
-        .post(&format!("{}/api/generate", ollama_url))
-        .json(&serde_json::json!({
-            "model": model,
-            "prompt": "",
-            "keep_alive": 0
-        }))
-        .send().await;
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ScreenCaptureData {
     pub data: Vec<u8>,
@@ -310,7 +293,7 @@ pub async fn detect_ui_elements(image_path: String) -> Result<Vec<UIElement>, St
     Ok(elements)
 }
 
-/// Query AI with vision capabilities using Ollama chat API + qwen3.5:9b
+/// Query an installed vision-capable model selected by NexusOS.
 #[command]
 pub async fn query_vision_ai(
     prompt: String,
@@ -334,18 +317,13 @@ pub async fn query_vision_ai(
         image
     };
     
-    let model = "qwen3.5:9b";
-
-    // Unload the text model from VRAM before loading the vision model.
-    // RTX 4080 has 16 GB VRAM; qwen3.5:9b uses ~12 GB and
-    // qwen3.5:9b uses ~8 GB — they cannot coexist.
-    let agent_model = std::env::var("AGENT_MODEL")
-        .unwrap_or_else(|_| "qwen3.5:9b".to_string());
     let ollama_base = format!("http://{}:{}", host, port);
-    unload_model(&ollama_base, &agent_model).await;
+    let model = crate::model_router::select_model(
+        crate::model_router::TaskKind::Vision, &ollama_base
+    ).await?;
 
-    // keep_alive:0 — unload vision model immediately after response so VRAM
-    // is freed for the text model on the very next agent step.
+    // Let the inference host manage residency. A multimodal coordinator can
+    // serve both requests without being explicitly unloaded before and after.
     let request_body = serde_json::json!({
         "model": model,
         "messages": [{
@@ -354,7 +332,7 @@ pub async fn query_vision_ai(
             "images": [raw_b64]
         }],
         "stream": false,
-        "keep_alive": 0,
+        "think": false,
         "options": { "temperature": 0.3, "num_predict": 1024 }
     });
     

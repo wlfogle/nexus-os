@@ -1,0 +1,6 @@
+# Disposable Nexus Terminal workflow task
+Only calculator.py may be edited. Inspect calculator.py and test_calculator.py
+before changing code. Fix addition without modifying tests or these rules.
+Verify using exactly: python3 -I -B test_calculator.py
+Do not use Git, network access, package installation, services, or other projects.
+Explain the change and actual test result. Do not claim success before verification.

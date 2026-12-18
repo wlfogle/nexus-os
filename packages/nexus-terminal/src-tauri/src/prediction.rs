@@ -27,6 +27,7 @@ pub async fn predict_command(
     history: &[String],
     cwd: &str,
     ollama_url: &str,
+    use_ai: bool,
 ) -> Option<String> {
     let partial = partial_input.trim();
 
@@ -49,7 +50,13 @@ pub async fn predict_command(
         }
     }
 
-    // ── Stage 2: AI prediction via qwen3.5:4b ────────────────────────────────
+    // Background typing must not load another model or queue behind the active agent.
+    // Callers explicitly opt into the AI stage; history completion stays instantaneous.
+    if !use_ai {
+        return None;
+    }
+
+    // ── Stage 2: explicitly requested AI prediction ─────────────────────────
     let client = match Client::builder()
         .timeout(Duration::from_secs(8))
         .build()
@@ -78,6 +85,7 @@ pub async fn predict_command(
         "model": PREDICT_MODEL,
         "messages": [{ "role": "user", "content": prompt }],
         "stream": false,
+        "think": false,
         "options": {
             "temperature": 0.1,   // Low temp = deterministic, likely correct
             "num_predict": MAX_PREDICT_TOKENS,

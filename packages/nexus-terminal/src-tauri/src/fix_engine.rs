@@ -388,7 +388,17 @@ pub async fn scan_and_fix<R: tauri::Runtime>(
     }
 
     // ── 2. Scan all projects ──────────────────────────────────────────────────
-    let code_model = select_model(TaskKind::CodeFix, &ollama_url).await;
+    let code_model = match select_model(TaskKind::CodeFix, &ollama_url).await {
+        Ok(model) => model,
+        Err(error) => {
+            emit_progress(&app, &session_id, "failed", &error, true, 0, 0);
+            let _ = app.emit("agent-error", crate::agent::AgentErrorEvent {
+                session_id,
+                error,
+            });
+            return;
+        }
+    };
     info!("fix_engine: using code model {}", code_model);
 
     let mut all_errors: Vec<(String /* project_type */, String /* project_dir */, Vec<CompilerError>)> = Vec::new();
@@ -578,25 +588,6 @@ pub async fn scan_and_fix<R: tauri::Runtime>(
     for dir in &package_dirs {
         let (ok, _) = run_tsc_check(dir).await;
         if ok { pass_count += 1; } else { fail_count += 1; }
-    }
-
-    // ── 5. Git commit if all pass ─────────────────────────────────────────────
-    if fail_count == 0 && total_fixed > 0 {
-        let commit_msg = format!(
-            "fix: auto-fixed {} file(s) via NexusTerminal fix engine\n\nCo-Authored-By: NexusAI <nexusai@nexusos.dev>",
-            total_fixed
-        );
-        let _ = tokio::process::Command::new("git")
-            .args(["add", "-A"])
-            .current_dir(&scan_path)
-            .output()
-            .await;
-        let _ = tokio::process::Command::new("git")
-            .args(["commit", "-m", &commit_msg])
-            .current_dir(&scan_path)
-            .output()
-            .await;
-        fix_log.push(format!("✅ Committed {} fix(es)", total_fixed));
     }
 
     // ── 6. Final report ───────────────────────────────────────────────────────
